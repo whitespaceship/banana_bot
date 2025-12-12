@@ -21,9 +21,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Banana API конфигурация
-BANANA_API_KEY = os.getenv('BANANA_API_KEY')
-BANANA_MODEL_KEY = os.getenv('BANANA_MODEL_KEY')
+# Banana API конфигурация (используем Gemini API key)
+BANANA_API_KEY = os.getenv('GEMINI_API_KEY')  # Твой Gemini API key
 TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
 
 # Состояния пользователей
@@ -332,103 +331,111 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await generate_image(update, context, user_id, state)
 
 async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, state: UserState):
-    """Генерация изображения через Banana API"""
+    """Генерация изображения через Gemini API (Nano Banana)"""
     
-    status_msg = await update.message.reply_text("⏳ Генерирую изображение...")
+    status_msg = await update.message.reply_text("⏳ Генерирую изображение через Gemini...")
     
     try:
-        # Подготовка payload
-        payload = {
-            "prompt": state.prompt,
-            "negative_prompt": state.negative_prompt,
-            "num_inference_steps": state.steps,
-            "guidance_scale": state.guidance_scale,
-            "width": state.width,
-            "height": state.height,
-            "num_images": state.num_images,
-        }
+        # URL для Gemini API
+        gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key={BANANA_API_KEY}"
         
-        if state.seed > 0:
-            payload["seed"] = state.seed
+        # Подготовка содержимого
+        parts = []
+        
+        # Добавляем промпт
+        prompt_text = f"Generate an image: {state.prompt}"
+        if state.negative_prompt:
+            prompt_text += f"\nAvoid: {state.negative_prompt}"
+        
+        parts.append({"text": prompt_text})
         
         # Image to Image режим
         if state.mode in ['img2img', 'img2img_blend']:
             if user_id in user_images and len(user_images[user_id]) > 0:
-                # Конвертируем в base64
+                # Конвертируем изображение в base64
                 import base64
                 img_bytes = user_images[user_id][0]
                 img_bytes.seek(0)
                 img_b64 = base64.b64encode(img_bytes.read()).decode('utf-8')
-                payload["image"] = img_b64
-                payload["strength"] = state.strength
                 
+                parts.append({
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": img_b64
+                    }
+                })
+                
+                # Blend - добавляем второе изображение
                 if state.mode == 'img2img_blend' and len(user_images[user_id]) > 1:
                     img_bytes2 = user_images[user_id][1]
                     img_bytes2.seek(0)
                     img_b64_2 = base64.b64encode(img_bytes2.read()).decode('utf-8')
-                    payload["image2"] = img_b64_2
+                    
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": img_b64_2
+                        }
+                    })
         
-        # Вызов Banana API
+        # Payload для Gemini API
+        payload = {
+            "contents": [{
+                "parts": parts
+            }],
+            "generationConfig": {
+                "temperature": 0.4,
+                "topK": 32,
+                "topP": 1,
+                "maxOutputTokens": 4096,
+                "responseMimeType": "text/plain"
+            }
+        }
+        
+        # Вызов Gemini API
         async with aiohttp.ClientSession() as session:
-            headers = {
-                "Content-Type": "application/json"
-            }
+            headers = {"Content-Type": "application/json"}
             
-            banana_url = f"https://api.banana.dev/start/v4"
-            request_data = {
-                "apiKey": BANANA_API_KEY,
-                "modelKey": BANANA_MODEL_KEY,
-                "modelInputs": payload
-            }
-            
-            async with session.post(banana_url, json=request_data, headers=headers) as resp:
+            async with session.post(gemini_url, json=payload, headers=headers) as resp:
                 if resp.status == 200:
                     result = await resp.json()
                     
-                    # Получаем результат
-                    if "modelOutputs" in result:
-                        outputs = result["modelOutputs"]
-                        
-                        # Обрабатываем изображения
-                        if isinstance(outputs, list):
-                            images_data = outputs
-                        elif "images" in outputs:
-                            images_data = outputs["images"]
-                        else:
-                            images_data = [outputs.get("image")]
-                        
-                        await status_msg.delete()
-                        
-                        # Отправляем изображения
-                        for idx, img_data in enumerate(images_data):
-                            if img_data:
-                                # Декодируем base64
-                                import base64
-                                img_bytes = base64.b64decode(img_data)
-                                
-                                caption = f"""
-🎨 <b>Generated Image {idx + 1}/{len(images_data)}</b>
+                    await status_msg.delete()
+                    
+                    # Извлекаем изображения из ответа
+                    if "candidates" in result:
+                        for candidate in result["candidates"]:
+                            if "content" in candidate:
+                                for part in candidate["content"].get("parts", []):
+                                    # Проверяем наличие inline_data с изображением
+                                    if "inline_data" in part:
+                                        img_data = part["inline_data"]["data"]
+                                        
+                                        # Декодируем base64
+                                        import base64
+                                        img_bytes = base64.b64decode(img_data)
+                                        
+                                        caption = f"""
+🎨 <b>Generated by Gemini (Nano Banana)</b>
 
 Prompt: <code>{state.prompt}</code>
-Steps: {state.steps} | Guidance: {state.guidance_scale}
-Size: {state.width}x{state.height}
+Mode: {state.mode}
 """
-                                
-                                await update.message.reply_photo(
-                                    photo=BytesIO(img_bytes),
-                                    caption=caption,
-                                    parse_mode='HTML'
-                                )
+                                        
+                                        await update.message.reply_photo(
+                                            photo=BytesIO(img_bytes),
+                                            caption=caption,
+                                            parse_mode='HTML'
+                                        )
                         
                         # Очищаем кэш изображений
                         if user_id in user_images:
                             user_images[user_id] = []
-                        
                     else:
-                        await status_msg.edit_text("❌ Ошибка: неверный формат ответа от API")
+                        await status_msg.edit_text("❌ Ошибка: изображение не сгенерировано")
                 else:
                     error_text = await resp.text()
-                    await status_msg.edit_text(f"❌ Ошибка API: {resp.status}\n{error_text[:200]}")
+                    await status_msg.edit_text(f"❌ Ошибка API: {resp.status}\n{error_text[:300]}")
     
     except Exception as e:
         logger.error(f"Error generating image: {e}")
